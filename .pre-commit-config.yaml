@@ -1,0 +1,64 @@
+# Local security scanning via the pre-commit framework.
+#
+# All hooks are `repo: local` with `language: system`: the tools come from
+# Homebrew and are updated with `brew upgrade`, so there are no pinned revs.
+#
+# Setup (once per clone):
+#   brew install pre-commit gitleaks bandit semgrep trivy uv
+#   pre-commit install
+#
+# Usage:
+#   pre-commit run --all-files                       # every commit-stage hook
+#   pre-commit run --all-files --hook-stage manual   # Trivy full scan
+#   pre-commit run <hook-id> --all-files             # one hook, e.g. bandit
+#
+# New, untracked files are not scanned until they are staged; use
+# `git add -N <file>` to include them without staging their content.
+
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (staged secrets)
+        entry: gitleaks git --pre-commit --staged --redact --no-banner
+        language: system
+        pass_filenames: false
+
+      - id: bandit
+        name: bandit (python security, medium+)
+        # Low findings (e.g. try/except/pass) are noise and must not block commits.
+        entry: bandit -q --severity-level medium
+        language: system
+        types: [python]
+        exclude: ^tests/
+
+      - id: semgrep
+        name: semgrep (python, javascript, owasp-top-ten)
+        entry: >-
+          semgrep scan --error --quiet --metrics off
+          --config p/python --config p/javascript --config p/owasp-top-ten
+        language: system
+        types_or: [python, javascript]
+
+      - id: pip-audit
+        name: pip-audit (manifest.json requirements)
+        entry: scripts/audit_manifest_deps.sh
+        language: system
+        files: ^custom_components/alexa_shopping_categoriser/manifest\.json$
+        pass_filenames: false
+
+      - id: trivy
+        name: trivy fs (vuln, secret, misconfig)
+        # DOCKER_CONFIG override works around a leftover Docker Desktop
+        # credsStore that breaks the vulnerability DB download.
+        # .kiro/settings/mcp.json is gitignored (never committed) and holds a local
+        # HA token for the MCP server, so it is skipped.
+        entry: >-
+          env DOCKER_CONFIG=/nonexistent-trivy-docker-config
+          trivy fs --quiet --exit-code 1 --scanners vuln,secret,misconfig
+          --skip-dirs .venv --skip-dirs .worktrees --skip-dirs .git
+          --skip-files .kiro/settings/mcp.json .
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
