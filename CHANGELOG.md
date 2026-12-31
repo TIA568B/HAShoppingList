@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-31
+
+### Changed
+- **Ticks and undos now show instantly** and sync in the background, instead of waiting for Home
+  Assistant and Amazon to reply. Undo is available straight away, and quick tick/undo taps on one
+  item are sent in order.
+- The card no longer rebuilds itself when unrelated Home Assistant entities change, which could
+  swallow a tap.
+
+### Fixed
+- **Ticked items no longer flicker back to unticked** when an update arrives before the sensor has
+  caught up, and ticking the last item in a group keeps its Undo button on screen.
+- **Restored fixes lost when 0.10.2 rebuilt the card from out-of-date source:** typed text and
+  focus in "Add an item" survive updates (0.9.3), Focus is a Focus/Show all toggle that keeps
+  No Preference open (0.9.4, 0.9.5), add-item keystrokes are kept from Home Assistant shortcuts
+  (0.9.2), and tick/undo calls have an 8s timeout with 5 attempts (0.10.0).
+- Shops with only completed items are hidden again instead of showing as "(0)".
+- CI now fails if the shipped card bundle does not match its source.
+
 ## [0.10.6] - 2026-11-01
 
 ### Fixed

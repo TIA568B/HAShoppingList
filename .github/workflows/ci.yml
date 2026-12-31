@@ -54,3 +54,5 @@ jobs:
         run: npm test
       - name: Build bundle
         run: npm run build
+      - name: Shipped bundle matches source
+        run: diff dist/alexa-shopping-categoriser-card.js ../../custom_components/alexa_shopping_categoriser/www/alexa-shopping-categoriser-card.js

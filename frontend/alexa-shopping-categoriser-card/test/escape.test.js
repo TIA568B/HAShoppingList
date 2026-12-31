@@ -15,7 +15,7 @@ test("stopKeyboardPropagation stops keydown/keyup/keypress but not default", () 
     let prevented = false;
     input.dispatch(type, {
       key: "c",
-      stopPropagation: () => {
+      stopImmediatePropagation: () => {
         stopped = true;
       },
       preventDefault: () => {

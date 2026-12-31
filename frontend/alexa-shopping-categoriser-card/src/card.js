@@ -60,8 +60,13 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
   }
 
   set hass(hass) {
+    const previous = this._hass && this._hass.states[this._config.entity];
     this._hass = hass;
     const state = hass && hass.states[this._config.entity];
+    // HA assigns `hass` on every state change of ANY entity. State objects are immutable, so
+    // an identical reference means our sensor did not change: skip the rebuild. Rebuilding
+    // here would replace a checkbox mid-press and swallow the tap.
+    if (state && state === previous) return;
     if (state) {
       const uids = new Set();
       const checkedByUid = new Map();
@@ -76,10 +81,7 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
         }
       }
       this._tick.reconcile(uids, checkedByUid);
-      const adopted = this._adds.reconcile(inbound);
-      // Adopted placeholders now correspond to real uids; nothing else to do — the next
-      // render uses the inbound projection directly.
-      void adopted;
+      this._adds.reconcile(inbound);
     }
     this._render();
   }
@@ -178,6 +180,23 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
       this._built = true;
     }
     const container = this._container;
+    // Preserve the add-item field across the full rebuild. Every sensor update re-renders by
+    // replacing all children, which would otherwise destroy the focused <input>, drop what the user typed, and (on mobile) dismiss the keyboard.
+    // Capture value + focus + caret here and restore them after the add row is rebuilt.
+    this._addFocus = null;
+    if (this._addInput) {
+      const active = this.shadowRoot.activeElement === this._addInput;
+      this._addFocus = {
+        value: this._addInput.value,
+        focused: active,
+        start: active ? this._addInput.selectionStart : null,
+        end: active ? this._addInput.selectionEnd : null,
+      };
+    }
+    // The current input node is about to be detached; drop the reference so an early-return
+    // render path (unavailable/empty) can't later read a stale, detached element.
+    this._addInput = null;
+
     // Clear children (rebuild body). Style node persists on the shadow root.
     container.replaceChildren();
 
@@ -205,7 +224,7 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
     this._renderReviewBanner(container, attrs);
     this._renderAddRow(container);
 
-    const grace = (attrs.options && attrs.options.grace_period_seconds) || 9;
+    const grace = (attrs.options && attrs.options.grace_period_seconds) || 30;
     let groups = [...(attrs.shop_groups || [])];
     if (this._config.no_preference_position === "first") {
       groups = groups.sort((a, b) =>
@@ -213,10 +232,14 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
       );
     }
     const allShopNames = groups.map((g) => g.name);
+    // Auto-collapse hints per shop, so Focus's toggle can judge effective state for shops the
+    // user hasn't manually toggled.
+    const shopAutoHints = {};
+    for (const g of groups) shopAutoHints[g.name] = this._shopAutoHint(g);
 
     let renderedShops = 0;
     for (const shop of groups) {
-      const el = this._renderShop(shop, grace, allShopNames);
+      const el = this._renderShop(shop, grace, allShopNames, shopAutoHints);
       if (el !== null) {
         container.appendChild(el);
         renderedShops += 1;
@@ -289,7 +312,8 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
     input.type = "text";
     input.placeholder = "Add an item…";
     input.setAttribute("aria-label", "Add an item");
-    stopKeyboardPropagation(input);
+    // Keep a live reference so _render can carry value/focus/caret across a rebuild.
+    this._addInput = input;
     const add = document.createElement("button");
     setText(add, "Add");
     const submit = () => {
@@ -299,75 +323,137 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
       this._addItem(text);
     };
     add.addEventListener("click", submit);
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submit();
-    });
+    // Capture phase and registered first: stopKeyboardPropagation swallows everything after it.
+    input.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Enter") submit();
+      },
+      { capture: true },
+    );
+    stopKeyboardPropagation(input);
     row.append(input, add);
     container.appendChild(row);
+
+    // Restore what the user had typed and, if the field was focused before the rebuild,
+    // re-focus it and restore the caret. This is what stops a background HA state update
+    // from dismissing the mobile keyboard mid-typing.
+    const saved = this._addFocus;
+    if (saved) {
+      input.value = saved.value;
+      if (saved.focused) {
+        input.focus();
+        if (saved.start != null) {
+          try {
+            input.setSelectionRange(saved.start, saved.end);
+          } catch {
+            // setSelectionRange throws for some input types/states; caret restore is best-effort.
+          }
+        }
+      }
+    }
   }
 
-  _renderShop(shop, grace, allShopNames) {
+  // Checked state to display: a tick or undo still syncing wins over the sensor.
+  _isChecked(item) {
+    return this._tick.viewChecked(item.uid, !!item.checked);
+  }
+
+  // Unticked items always show; ticked ones only while undoable, or with show_completed.
+  _visibleItems(cat) {
+    const showCompleted = (this._attrs?.options?.show_completed) ?? false;
+    return (cat.items || []).filter(
+      (i) => !this._isChecked(i) || showCompleted || this._tick.isUndoable(i.uid),
+    );
+  }
+
+  // A category stays on screen while it has something left to buy or something to undo.
+  _isCategoryActive(cat) {
+    return (cat.items || []).some((i) => !this._isChecked(i) || this._tick.isUndoable(i.uid));
+  }
+
+  // The server's collapse-when-empty hints, ignored while a local tick or undo keeps the group
+  // active (otherwise ticking the last item would hide its own Undo button).
+  _shopAutoHint(shop) {
+    return !!shop.collapsed && !(shop.categories || []).some((c) => this._isCategoryActive(c));
+  }
+
+  _categoryAutoHint(cat) {
+    return !!cat.collapsed && !this._isCategoryActive(cat);
+  }
+
+  _renderShop(shop, grace, allShopNames, shopAutoHints = {}) {
+    const categories = (shop.categories || []).filter((c) => this._isCategoryActive(c));
+    // A shop with nothing left to buy or undo is not displayed at all.
+    if (categories.length === 0) return null;
+
     const section = document.createElement("section");
     section.className = "asc-shop";
 
-    const shopUnchecked = (shop.categories || []).reduce(
-      (n, c) => n + (c.items || []).filter((i) => !i.checked).length,
+    const shopUnchecked = categories.reduce(
+      (n, c) => n + (c.items || []).filter((i) => !this._isChecked(i)).length,
       0,
     );
-    const collapsed = this._collapse.isShopCollapsed(shop.name, !!shop.collapsed);
+    const autoHint = this._shopAutoHint(shop);
+    const collapsed = this._collapse.isShopCollapsed(shop.name, autoHint);
 
     const header = document.createElement("button");
     header.className = "asc-shop-header";
     header.setAttribute("aria-expanded", String(!collapsed));
     setText(header, `${shop.name} (${shopUnchecked})`);
     header.addEventListener("click", () => {
-      this._collapse.toggleShop(shop.name, !!shop.collapsed);
+      this._collapse.toggleShop(shop.name, autoHint);
       this._render();
     });
     section.appendChild(header);
 
+    // Focus is a toggle: focus this shop (collapse the rest), and if it is already the only
+    // expanded shop, tapping again expands everything ("Show all"). Without the toggle there
+    // was no way to undo a focus from the button — the other shops stayed collapsed.
+    const isFocused = this._collapse.isShopFocused(shop.name, allShopNames, shopAutoHints);
     const focus = document.createElement("button");
     focus.className = "asc-focus";
-    setText(focus, "Focus");
-    focus.setAttribute("aria-label", `Focus ${shop.name}`);
-    focus.addEventListener("click", () => {
-      this._collapse.focusShop(shop.name, allShopNames);
+    setText(focus, isFocused ? "Show all" : "Focus");
+    focus.setAttribute(
+      "aria-label",
+      isFocused ? "Show all shops" : `Focus ${shop.name}`,
+    );
+    focus.setAttribute("aria-pressed", String(isFocused));
+    focus.addEventListener("click", (e) => {
+      // Don't let the click also toggle the header's collapse.
+      e.stopPropagation();
+      if (isFocused) {
+        this._collapse.expandAll(allShopNames);
+      } else {
+        this._collapse.focusShop(shop.name, allShopNames);
+      }
       this._render();
     });
     header.appendChild(focus);
 
     if (collapsed) return section;
 
-    let renderedCategories = 0;
-    for (const cat of shop.categories || []) {
-      const el = this._renderCategory(shop, cat, grace);
-      if (el !== null) {
-        section.appendChild(el);
-        renderedCategories += 1;
-      }
+    for (const cat of categories) {
+      section.appendChild(this._renderCategory(shop, cat, grace));
     }
-    // A shop with no non-empty categories is not displayed at all.
-    if (renderedCategories === 0) return null;
     return section;
   }
 
   _renderCategory(shop, cat, grace) {
-    const items = cat.items || [];
-    const unchecked = items.filter((i) => !i.checked).length;
-    // Empty categories (zero unchecked items) are not displayed at all — no header,
-    // no placeholder. This matches the header count shown to the user.
-    if (unchecked === 0) return null;
+    const items = this._visibleItems(cat);
+    const unchecked = items.filter((i) => !this._isChecked(i)).length;
 
     const wrap = document.createElement("div");
     wrap.className = "asc-cat";
-    const collapsed = this._collapse.isCategoryCollapsed(shop.name, cat.name, !!cat.collapsed);
+    const autoHint = this._categoryAutoHint(cat);
+    const collapsed = this._collapse.isCategoryCollapsed(shop.name, cat.name, autoHint);
 
     const header = document.createElement("button");
     header.className = "asc-cat-header";
     header.setAttribute("aria-expanded", String(!collapsed));
     setText(header, `${cat.name} (${unchecked})`);
     header.addEventListener("click", () => {
-      this._collapse.toggleCategory(shop.name, cat.name, !!cat.collapsed);
+      this._collapse.toggleCategory(shop.name, cat.name, autoHint);
       this._render();
     });
     wrap.appendChild(header);
@@ -387,13 +473,13 @@ export class AlexaShoppingCategoriserCard extends HTMLElement {
     const li = document.createElement("li");
     li.className = "asc-item";
 
-    const checked = item.checked || this._tick.isUndoable(item.uid);
+    const checked = this._isChecked(item);
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = checked;
     box.setAttribute("aria-label", item.name);
     box.addEventListener("change", () => {
-      if (this._tick.isUndoable(item.uid) || item.checked) {
+      if (this._isChecked(item)) {
         this._tick.undo(item.uid, item.name);
       } else {
         this._tick.tap(item.uid, item.name, grace);

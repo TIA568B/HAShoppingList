@@ -66,8 +66,8 @@ contract is canonical in `docs/plans/06-data-model-and-contract.md`.
 
 ## Client retry / error surfacing
 
-- Every write (complete, reversing undo, add) retries with bounded exponential backoff (≈3
-  attempts) and, on exhaustion, **reverts the optimistic UI** and surfaces a visible,
+- Tick and undo writes show their result **immediately**, then retry with bounded exponential
+  backoff (5 attempts, 8s timeout each) and, on exhaustion, **reverts the optimistic UI** and surfaces a visible,
   dismissible error naming the item and action (Req 5.4). Never fail silently.
 
 ## Security (card runs in the HA frontend context)
@@ -83,6 +83,9 @@ contract is canonical in `docs/plans/06-data-model-and-contract.md`.
   interactive controls, sufficient contrast, and the undo affordance reachable without a mouse.
 
 ## Packaging / resource registration
+
+- **Never edit the bundle in `www/` by hand.** Edit `src/`, run `npm run build`, and copy `dist/`
+  into `www/`. CI fails if they differ: hand edits were silently lost by the 0.10.2 rebuild.
 
 - Serve the built asset from the integration (`async_register_static_paths` + `add_extra_js_url`);
   users must not hand-install JS.
