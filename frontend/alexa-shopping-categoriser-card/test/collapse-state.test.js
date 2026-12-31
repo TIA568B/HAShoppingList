@@ -33,11 +33,23 @@ test("manual state persists across renders (independent of hint changes)", () =>
   assert.equal(c.isShopCollapsed("Aldi", false), true);
 });
 
-test("focusShop collapses all other shops", () => {
+test("focusShop collapses all other shops but keeps No Preference open", () => {
   const c = new CollapseState();
   c.focusShop("Asda", ["Aldi", "Asda", "Tesco", "No Preference"]);
   assert.equal(c.isShopCollapsed("Asda", false), false);
   assert.equal(c.isShopCollapsed("Aldi", false), true);
   assert.equal(c.isShopCollapsed("Tesco", false), true);
-  assert.equal(c.isShopCollapsed("No Preference", false), true);
+  assert.equal(c.isShopCollapsed("No Preference", false), false);
+});
+
+test("isShopFocused reflects focus, and expandAll clears it", () => {
+  const c = new CollapseState();
+  const shops = ["Aldi", "Asda", "No Preference"];
+  assert.equal(c.isShopFocused("Asda", shops), false);
+  c.focusShop("Asda", shops);
+  assert.equal(c.isShopFocused("Asda", shops), true);
+  assert.equal(c.isShopFocused("Aldi", shops), false);
+  c.expandAll(shops);
+  assert.equal(c.isShopFocused("Asda", shops), false);
+  assert.equal(c.isShopCollapsed("Aldi", false), false);
 });

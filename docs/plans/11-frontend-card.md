@@ -46,17 +46,22 @@ tick/undo/add/edit interactions.
 ```mermaid
 stateDiagram-v2
     [*] --> Unchecked
-    Unchecked --> Completing: tap (optimistic checked) -> todo.update_item(completed)
+    Unchecked --> Completing: tap (shown ticked + Undo at once) -> todo.update_item(completed)
     Completing --> Unchecked: failure after retries (revert + toast, Req 5.4)
     Completing --> UndoWindow: success (start Ns undo window, show Undo)
     UndoWindow --> Reversing: tap Undo -> todo.update_item(needs_action)
+    Completing --> Reversing: tap Undo (waits for the attempt in flight)
     UndoWindow --> Completed: window expires (drop Undo affordance)
-    Reversing --> Unchecked: success
-    Reversing --> Completed: failure after retries (item stays completed + toast)
-    Completed --> Unchecked: tap Undo -> todo.update_item(needs_action)
+    Reversing --> Reverted: success (shown unticked while the sensor catches up)
+    Reverted --> Unchecked: settle timer
+    Reversing --> UndoWindow: failure after retries (item stays completed + toast)
 ```
 
 - The completion is sent **on tap**, not on window expiry, so a closed card never drops it.
+- Calls for one `uid` never overlap: a newer tap/undo stops the older one's retries and waits for
+  its current attempt, so the last thing the user did is the last thing sent.
+- An inbound "unchecked" only cancels the undo window once the source has first shown the
+  completion; before that it is a stale update, not a reversal.
 - Undo state is tracked independently per `uid` in a `Map` (Req 4.5).
 - **Reconciliation (source wins — finding M-7):** when a sensor update arrives, merge by `uid`.
   If the source shows the item was changed/removed on Alexa directly, adopt the source state and

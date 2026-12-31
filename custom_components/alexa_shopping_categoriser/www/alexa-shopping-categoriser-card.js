@@ -111,6 +111,10 @@ class AddReconciler {
   }
 }
 
+// The always-present default shop bucket for items with no assigned store. When focusing a
+// shop we keep this expanded too, since unassigned items can be picked up at any store.
+const NO_PREFERENCE = "No Preference";
+
 // Card-local manual collapse state, independent per shop and per category (Req 7.7).
 // Never written back to the sensor. Composes with the server auto-collapse hint:
 // - manual override (if the user has explicitly toggled) wins;
@@ -147,10 +151,39 @@ class CollapseState {
     return this._cats.has(key) ? this._cats.get(key) : autoHint;
   }
 
-  // Collapse every shop except the given one ("focus this shop").
+  // Collapse every shop except the focused one — but always keep "No Preference" expanded
+  // too, since unassigned items can be bought at any store you're focusing on.
   focusShop(focusShop, allShopNames) {
     for (const name of allShopNames) {
-      this._shops.set(name, name !== focusShop);
+      const keepOpen = name === focusShop || name === NO_PREFERENCE;
+      this._shops.set(name, !keepOpen);
+    }
+  }
+
+  // True when `focusShop` is currently focused: it is expanded and every other shop is
+  // collapsed, ignoring "No Preference" (which focus deliberately leaves open). `autoHints`
+  // maps shopName -> server hint so shops the user hasn't manually toggled are judged by
+  // their effective state.
+  isShopFocused(focusShop, allShopNames, autoHints = {}) {
+    let sawFocus = false;
+    for (const name of allShopNames) {
+      const collapsed = this.isShopCollapsed(name, !!autoHints[name]);
+      if (name === focusShop) {
+        if (collapsed) return false; // the focused shop must itself be expanded
+        sawFocus = true;
+      } else if (name === NO_PREFERENCE) {
+        continue; // focus leaves No Preference open, so its state never breaks focus
+      } else if (!collapsed) {
+        return false; // some other real shop is still expanded => not focused
+      }
+    }
+    return sawFocus;
+  }
+
+  // Expand every shop ("show all") — clears a previous focus.
+  expandAll(allShopNames) {
+    for (const name of allShopNames) {
+      this._shops.set(name, false);
     }
   }
 }
@@ -166,12 +199,23 @@ function setText(el, value) {
 }
 
 // Prevent keystrokes typed into a form field from bubbling out of the card and triggering
-// Home Assistant's global keyboard shortcuts (e.g. "c" quick-bar, "e", "a"). HA listens for
-// these on document; without this, typing a category/shop name fires shortcuts and the
-// field is unusable. We stop propagation but do NOT preventDefault, so normal typing works.
+// Home Assistant's global keyboard shortcuts (e.g. "c" quick-bar, "e", "a"). HA registers a
+// shortcut listener on `window` (tinykeys, via ShortcutManager); without this, typing a
+// category/shop/item name fires those shortcuts and the field is unusable.
+//
+// We register in the CAPTURE phase (as well as bubble) and use stopImmediatePropagation so
+// the event never reaches HA's window-level listener regardless of which phase HA listens in.
+// A plain bubble-phase stopPropagation is not enough if HA ever listens in the capture phase
+// (the event would reach window before our handler ran). We deliberately do NOT call
+// preventDefault, so the keystroke still lands in the input as normal text.
+//
+// Any key handler the field itself needs (e.g. Enter to submit) must be registered BEFORE
+// calling this, in the capture phase, or it is swallowed too.
 function stopKeyboardPropagation(el) {
+  const swallow = (e) => e.stopImmediatePropagation();
   for (const type of ["keydown", "keyup", "keypress"]) {
-    el.addEventListener(type, (e) => e.stopPropagation());
+    el.addEventListener(type, swallow, { capture: true });
+    el.addEventListener(type, swallow);
   }
 }
 
@@ -179,21 +223,55 @@ function stopKeyboardPropagation(el) {
 // docs/plans/08 & 11). Pure of the DOM: I/O (service calls), timers, and change
 // notifications are injected so this is unit-testable without a browser.
 //
+// The view changes on tap; the network catches up behind it.
+//
 // Model:
-//   Unchecked --tap--> (send completed) --success--> UndoWindow --expire--> Completed
-//                                        --fail(retries)--> Unchecked (revert + error)
-//   UndoWindow/Completed --undo--> (send needs_action) --success--> Unchecked
+//   Unchecked --tap--> COMPLETING (shown ticked) --success--> UNDO_WINDOW --expire--> (source)
+//                                                --fail(retries)--> Unchecked (revert + error)
+//   COMPLETING/UNDO_WINDOW --undo--> REVERSING (shown unticked) --success--> REVERTED --> (source)
+//                                                --fail(retries)--> UNDO_WINDOW (still completed)
+//   Calls for one uid never overlap: a newer tap/undo stops the older one's retries, waits for
+//   its current attempt, then sends.
 //   Source-wins reconcile cancels a local undo affordance if the source changed the uid.
 
 const ItemState = Object.freeze({
   UNCHECKED: "unchecked",
   COMPLETING: "completing",
   UNDO_WINDOW: "undo_window",
-  COMPLETED: "completed",
   REVERSING: "reversing",
+  REVERTED: "reverted",
 });
 
-const DEFAULT_RETRIES = 3;
+const DEFAULT_RETRIES = 5;
+
+// Per-attempt timeout for a source service call. On poor reception a request can otherwise
+// stall for a long time (the browser's own timeout can be tens of seconds), leaving the
+// item stuck in COMPLETING with no feedback. Failing an attempt fast lets the retry/backoff
+// loop take over quickly, so the tick feels responsive even when the network is flaky.
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 8000;
+
+// Wrap a promise with a timeout. Rejects with a timeout error if `promise` has not settled
+// within `ms`. The underlying HA call may still complete server-side; that is fine — the
+// backend owns the end state (complete-on-tap) and the next inbound refresh reconciles.
+function withTimeout(promise, ms, timer, clearFn) {
+  if (!ms || ms <= 0) return promise;
+  return new Promise((resolve, reject) => {
+    const handle = timer(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    promise.then(
+      (v) => {
+        clearFn(handle);
+        resolve(v);
+      },
+      (err) => {
+        clearFn(handle);
+        reject(err);
+      },
+    );
+  });
+}
+
+// How long a finished undo keeps showing as unticked while the sensor catches up.
+const REVERT_SETTLE_MS = 5000;
 
 class TickController {
   /**
@@ -205,6 +283,7 @@ class TickController {
    * @param {(handle:any)=>void} [deps.clearTimer]
    * @param {(ms:number)=>Promise<void>} [deps.sleep]                      backoff sleep (test seam)
    * @param {number} [deps.retries]
+   * @param {number} [deps.attemptTimeoutMs]  give up on one attempt after this long
    */
   constructor(deps) {
     this._updateItem = deps.updateItem;
@@ -214,8 +293,12 @@ class TickController {
     this._clearTimer = deps.clearTimer || ((h) => clearTimeout(h));
     this._sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this._retries = deps.retries ?? DEFAULT_RETRIES;
-    /** @type {Map<string, {state:string, name:string, timer:any}>} */
+    this._attemptTimeoutMs = deps.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+    /** @type {Map<string, {state:string, name:string, grace:number, timer:any,
+     *   confirmed:boolean, op:Promise<string>|null}>} */
     this._items = new Map();
+    /** @type {Map<string, boolean>} last checked state per uid reported by the source */
+    this._source = new Map();
   }
 
   /** Return the tracked local state for a uid, or null. */
@@ -227,34 +310,46 @@ class TickController {
   /** True while the undo affordance should be shown for this uid. */
   isUndoable(uid) {
     const s = this.getState(uid);
-    return s === ItemState.UNDO_WINDOW;
+    return s === ItemState.COMPLETING || s === ItemState.UNDO_WINDOW;
+  }
+
+  /** Checked state to display: local intent if tracked, else what the source says. */
+  viewChecked(uid, sourceChecked) {
+    const s = this.getState(uid);
+    if (s === ItemState.COMPLETING || s === ItemState.UNDO_WINDOW) return true;
+    if (s === ItemState.REVERSING || s === ItemState.REVERTED) return false;
+    return sourceChecked;
   }
 
   /**
-   * User taps an unchecked item. Sends completion immediately; on success starts the
-   * per-item undo window. On exhausted failure reverts and surfaces an error.
+   * User taps an unchecked item. Shows it ticked and sends completion immediately; on success
+   * starts the per-item undo window. On exhausted failure reverts and surfaces an error.
    */
   async tap(uid, name, gracePeriodSeconds) {
-    this._set(uid, { state: ItemState.COMPLETING, name, timer: null });
-    const ok = await this._sendWithRetry(uid, "completed", name, "complete");
-    if (!ok) {
-      this._clear(uid);
-      return;
-    }
-    this._startUndoWindow(uid, name, gracePeriodSeconds);
+    const entry = this._begin(uid, ItemState.COMPLETING, name, gracePeriodSeconds);
+    const result = await this._run(uid, entry, "completed", "complete");
+    if (this._items.get(uid) !== entry) return; // superseded, or the card was torn down
+    if (result === "ok") this._startUndoWindow(uid, entry);
+    else this._clear(uid);
   }
 
-  /** User taps undo (within window or after completion). Reverses via needs_action. */
+  /** User taps undo, possibly before the completion has synced. Reverses via needs_action. */
   async undo(uid, name) {
-    const entry = this._items.get(uid);
-    if (entry && entry.timer) this._clearTimer(entry.timer);
-    this._set(uid, { state: ItemState.REVERSING, name: name ?? entry?.name, timer: null });
-    const ok = await this._sendWithRetry(uid, "needs_action", name ?? entry?.name, "undo");
-    if (ok) {
-      this._clear(uid);
+    const previous = this._items.get(uid);
+    const entry = this._begin(uid, ItemState.REVERSING, name ?? previous?.name, previous?.grace);
+    const result = await this._run(uid, entry, "needs_action", "undo");
+    if (this._items.get(uid) !== entry) return;
+    if (result === "ok") {
+      // The sensor may still report the old completion for a moment; hold the unticked view.
+      entry.state = ItemState.REVERTED;
+      entry.timer = this._setTimer(() => {
+        if (this._items.get(uid) === entry) this._clear(uid);
+      }, REVERT_SETTLE_MS);
+      this._onChange();
+    } else if (this._source.get(uid) === false) {
+      this._clear(uid); // the completion never landed either
     } else {
-      // Undo failed after retries: item stays completed (safe direction).
-      this._set(uid, { state: ItemState.COMPLETED, name: name ?? entry?.name, timer: null });
+      this._startUndoWindow(uid, entry); // still completed: let the user try again
     }
   }
 
@@ -266,29 +361,25 @@ class TickController {
    * @param {Map<string,boolean>} checkedByUid  uid -> checked (from source)
    */
   reconcile(sourceUids, checkedByUid) {
+    this._source = checkedByUid;
     for (const [uid, entry] of [...this._items.entries()]) {
-      // Only adopt source state for items that are in a resolved local state; an
-      // in-flight COMPLETING/REVERSING call is left to resolve on its own.
-      if (entry.state === ItemState.COMPLETING || entry.state === ItemState.REVERSING) {
-        continue;
-      }
-      if (!sourceUids.has(uid)) {
-        // Removed on Alexa directly -> cancel affordance.
-        if (entry.timer) this._clearTimer(entry.timer);
-        this._clear(uid);
-        continue;
-      }
       const sourceChecked = checkedByUid.get(uid);
-      // If the source now shows unchecked while we think it is completed/undo-window,
-      // the user (or Alexa) reversed it elsewhere -> adopt and drop the affordance.
-      if (sourceChecked === false) {
-        if (entry.timer) this._clearTimer(entry.timer);
+      if (entry.state === ItemState.COMPLETING && sourceChecked) entry.confirmed = true;
+      // In-flight calls resolve on their own; REVERTED expires on its own timer.
+      if (entry.state !== ItemState.UNDO_WINDOW) continue;
+      if (!sourceUids.has(uid)) {
+        this._clear(uid); // removed on Alexa directly
+      } else if (sourceChecked) {
+        entry.confirmed = true;
+      } else if (entry.confirmed) {
+        // The source had caught up with our completion and has since gone back to unchecked:
+        // reversed elsewhere. Before it catches up, "unchecked" is just stale and is ignored.
         this._clear(uid);
       }
     }
   }
 
-  /** Cancel all pending timers (card teardown). */
+  /** Cancel all pending timers (card teardown). Calls in flight carry on, so no tick is lost. */
   dispose() {
     for (const entry of this._items.values()) {
       if (entry.timer) this._clearTimer(entry.timer);
@@ -298,43 +389,79 @@ class TickController {
 
   // --- internals --------------------------------------------------------
 
-  _startUndoWindow(uid, name, gracePeriodSeconds) {
-    const ms = Math.max(1, Number(gracePeriodSeconds) || 30) * 1000;
-    const timer = this._setTimer(() => {
-      const entry = this._items.get(uid);
-      if (entry && entry.state === ItemState.UNDO_WINDOW) {
-        // Window expired: completion stands; remove from tracking so it's no longer considered undoable.
-        this._clear(uid);
-        this._onChange();
-      }
-    }, ms);
-    this._set(uid, { state: ItemState.UNDO_WINDOW, name, timer });
-  }
-
-  async _sendWithRetry(uid, status, name, action) {
-    let delay = 500;
-    for (let attempt = 1; attempt <= this._retries; attempt++) {
-      try {
-        await this._updateItem(uid, status);
-        return true;
-      } catch (err) {
-        if (attempt >= this._retries) {
-          this._onError({ name, action, error: String(err) });
-          return false;
-        }
-        await this._sleep(delay);
-        delay *= 3;
-      }
-    }
-    return false;
-  }
-
-  _set(uid, entry) {
+  /** Replace whatever is tracked for uid with a new intent and show it straight away. */
+  _begin(uid, state, name, grace) {
+    const previous = this._items.get(uid);
+    if (previous && previous.timer) this._clearTimer(previous.timer);
+    const entry = { state, name, grace, timer: null, confirmed: false, op: null };
+    entry.after = previous ? previous.op : null;
     this._items.set(uid, entry);
+    this._onChange();
+    return entry;
+  }
+
+  /** Send the entry's call once any older call for the same uid has settled. */
+  async _run(uid, entry, status, action) {
+    entry.op = (async () => {
+      if (entry.after) await entry.after;
+      entry.after = null;
+      return this._sendWithRetry(uid, entry, status, action);
+    })();
+    const result = await entry.op;
+    entry.op = null;
+    return result;
+  }
+
+  _isSuperseded(uid, entry) {
+    const current = this._items.get(uid);
+    return current !== undefined && current !== entry;
+  }
+
+  _startUndoWindow(uid, entry) {
+    const ms = Math.max(1, Number(entry.grace) || 30) * 1000;
+    entry.state = ItemState.UNDO_WINDOW;
+    entry.confirmed = entry.confirmed || this._source.get(uid) === true;
+    entry.timer = this._setTimer(() => {
+      // Window expired: completion stands (no extra call); fall back to the source state.
+      if (this._items.get(uid) === entry) this._clear(uid);
+    }, ms);
     this._onChange();
   }
 
+  /** @returns {Promise<"ok"|"failed"|"superseded">} */
+  async _sendWithRetry(uid, entry, status, action) {
+    const wanted = status === "completed";
+    const before = this._source.get(uid);
+    let delay = 500;
+    const maxDelay = 5000; // cap backoff so a long retry chain stays responsive
+    for (let attempt = 1; attempt <= this._retries; attempt++) {
+      if (this._isSuperseded(uid, entry)) return "superseded";
+      try {
+        await withTimeout(
+          Promise.resolve(this._updateItem(uid, status)),
+          this._attemptTimeoutMs,
+          this._setTimer,
+          this._clearTimer,
+        );
+        return "ok";
+      } catch (err) {
+        if (this._isSuperseded(uid, entry)) return "superseded";
+        // Only the reply was lost: the source has since changed to what we asked for.
+        if (before === !wanted && this._source.get(uid) === wanted) return "ok";
+        if (attempt >= this._retries) {
+          this._onError({ name: entry.name, action, error: String(err) });
+          return "failed";
+        }
+        await this._sleep(delay);
+        delay = Math.min(delay * 3, maxDelay);
+      }
+    }
+    return "failed";
+  }
+
   _clear(uid) {
+    const entry = this._items.get(uid);
+    if (entry && entry.timer) this._clearTimer(entry.timer);
     this._items.delete(uid);
     this._onChange();
   }
@@ -398,8 +525,13 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
   }
 
   set hass(hass) {
+    const previous = this._hass && this._hass.states[this._config.entity];
     this._hass = hass;
     const state = hass && hass.states[this._config.entity];
+    // HA assigns `hass` on every state change of ANY entity. State objects are immutable, so
+    // an identical reference means our sensor did not change: skip the rebuild. Rebuilding
+    // here would replace a checkbox mid-press and swallow the tap.
+    if (state && state === previous) return;
     if (state) {
       const uids = new Set();
       const checkedByUid = new Map();
@@ -513,6 +645,23 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
       this._built = true;
     }
     const container = this._container;
+    // Preserve the add-item field across the full rebuild. Every sensor update re-renders by
+    // replacing all children, which would otherwise destroy the focused <input>, drop what the user typed, and (on mobile) dismiss the keyboard.
+    // Capture value + focus + caret here and restore them after the add row is rebuilt.
+    this._addFocus = null;
+    if (this._addInput) {
+      const active = this.shadowRoot.activeElement === this._addInput;
+      this._addFocus = {
+        value: this._addInput.value,
+        focused: active,
+        start: active ? this._addInput.selectionStart : null,
+        end: active ? this._addInput.selectionEnd : null,
+      };
+    }
+    // The current input node is about to be detached; drop the reference so an early-return
+    // render path (unavailable/empty) can't later read a stale, detached element.
+    this._addInput = null;
+
     // Clear children (rebuild body). Style node persists on the shadow root.
     container.replaceChildren();
 
@@ -548,10 +697,14 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
       );
     }
     const allShopNames = groups.map((g) => g.name);
+    // Auto-collapse hints per shop, so Focus's toggle can judge effective state for shops the
+    // user hasn't manually toggled.
+    const shopAutoHints = {};
+    for (const g of groups) shopAutoHints[g.name] = this._shopAutoHint(g);
 
     let renderedShops = 0;
     for (const shop of groups) {
-      const el = this._renderShop(shop, grace, allShopNames);
+      const el = this._renderShop(shop, grace, allShopNames, shopAutoHints);
       if (el !== null) {
         container.appendChild(el);
         renderedShops += 1;
@@ -624,7 +777,8 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
     input.type = "text";
     input.placeholder = "Add an item…";
     input.setAttribute("aria-label", "Add an item");
-    stopKeyboardPropagation(input);
+    // Keep a live reference so _render can carry value/focus/caret across a rebuild.
+    this._addInput = input;
     const add = document.createElement("button");
     setText(add, "Add");
     const submit = () => {
@@ -634,80 +788,137 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
       this._addItem(text);
     };
     add.addEventListener("click", submit);
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submit();
-    });
+    // Capture phase and registered first: stopKeyboardPropagation swallows everything after it.
+    input.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Enter") submit();
+      },
+      { capture: true },
+    );
+    stopKeyboardPropagation(input);
     row.append(input, add);
     container.appendChild(row);
+
+    // Restore what the user had typed and, if the field was focused before the rebuild,
+    // re-focus it and restore the caret. This is what stops a background HA state update
+    // from dismissing the mobile keyboard mid-typing.
+    const saved = this._addFocus;
+    if (saved) {
+      input.value = saved.value;
+      if (saved.focused) {
+        input.focus();
+        if (saved.start != null) {
+          try {
+            input.setSelectionRange(saved.start, saved.end);
+          } catch {
+            // setSelectionRange throws for some input types/states; caret restore is best-effort.
+          }
+        }
+      }
+    }
   }
 
-  _renderShop(shop, grace, allShopNames) {
+  // Checked state to display: a tick or undo still syncing wins over the sensor.
+  _isChecked(item) {
+    return this._tick.viewChecked(item.uid, !!item.checked);
+  }
+
+  // Unticked items always show; ticked ones only while undoable, or with show_completed.
+  _visibleItems(cat) {
+    const showCompleted = (this._attrs?.options?.show_completed) ?? false;
+    return (cat.items || []).filter(
+      (i) => !this._isChecked(i) || showCompleted || this._tick.isUndoable(i.uid),
+    );
+  }
+
+  // A category stays on screen while it has something left to buy or something to undo.
+  _isCategoryActive(cat) {
+    return (cat.items || []).some((i) => !this._isChecked(i) || this._tick.isUndoable(i.uid));
+  }
+
+  // The server's collapse-when-empty hints, ignored while a local tick or undo keeps the group
+  // active (otherwise ticking the last item would hide its own Undo button).
+  _shopAutoHint(shop) {
+    return !!shop.collapsed && !(shop.categories || []).some((c) => this._isCategoryActive(c));
+  }
+
+  _categoryAutoHint(cat) {
+    return !!cat.collapsed && !this._isCategoryActive(cat);
+  }
+
+  _renderShop(shop, grace, allShopNames, shopAutoHints = {}) {
+    const categories = (shop.categories || []).filter((c) => this._isCategoryActive(c));
+    // A shop with nothing left to buy or undo is not displayed at all.
+    if (categories.length === 0) return null;
+
     const section = document.createElement("section");
     section.className = "asc-shop";
 
-    const shopUnchecked = (shop.categories || []).reduce(
-      (n, c) => n + (c.items || []).filter((i) => !i.checked).length,
+    const shopUnchecked = categories.reduce(
+      (n, c) => n + (c.items || []).filter((i) => !this._isChecked(i)).length,
       0,
     );
-    const collapsed = this._collapse.isShopCollapsed(shop.name, !!shop.collapsed);
+    const autoHint = this._shopAutoHint(shop);
+    const collapsed = this._collapse.isShopCollapsed(shop.name, autoHint);
 
     const header = document.createElement("button");
     header.className = "asc-shop-header";
     header.setAttribute("aria-expanded", String(!collapsed));
     setText(header, `${shop.name} (${shopUnchecked})`);
     header.addEventListener("click", () => {
-      this._collapse.toggleShop(shop.name, !!shop.collapsed);
+      this._collapse.toggleShop(shop.name, autoHint);
       this._render();
     });
     section.appendChild(header);
 
+    // Focus is a toggle: focus this shop (collapse the rest), and if it is already the only
+    // expanded shop, tapping again expands everything ("Show all"). Without the toggle there
+    // was no way to undo a focus from the button — the other shops stayed collapsed.
+    const isFocused = this._collapse.isShopFocused(shop.name, allShopNames, shopAutoHints);
     const focus = document.createElement("button");
     focus.className = "asc-focus";
-    setText(focus, "Focus");
-    focus.setAttribute("aria-label", `Focus ${shop.name}`);
-    focus.addEventListener("click", () => {
-      this._collapse.focusShop(shop.name, allShopNames);
+    setText(focus, isFocused ? "Show all" : "Focus");
+    focus.setAttribute(
+      "aria-label",
+      isFocused ? "Show all shops" : `Focus ${shop.name}`,
+    );
+    focus.setAttribute("aria-pressed", String(isFocused));
+    focus.addEventListener("click", (e) => {
+      // Don't let the click also toggle the header's collapse.
+      e.stopPropagation();
+      if (isFocused) {
+        this._collapse.expandAll(allShopNames);
+      } else {
+        this._collapse.focusShop(shop.name, allShopNames);
+      }
       this._render();
     });
     header.appendChild(focus);
 
     if (collapsed) return section;
 
-    let renderedCategories = 0;
-    for (const cat of shop.categories || []) {
-      const el = this._renderCategory(shop, cat, grace);
-      if (el !== null) {
-        section.appendChild(el);
-        renderedCategories += 1;
-      }
+    for (const cat of categories) {
+      section.appendChild(this._renderCategory(shop, cat, grace));
     }
-    // A shop with no non-empty categories is not displayed at all.
-    if (renderedCategories === 0) return null;
     return section;
   }
 
   _renderCategory(shop, cat, grace) {
-    const items = cat.items || [];
-    // Filter: include unchecked items always, and checked items only if show_completed=true OR they're in grace period.
-    const showCompleted = (this._attrs?.options?.show_completed) ?? false;
-    const displayItems = items.filter((i) =>
-      !i.checked || showCompleted || this._tick.isUndoable(i.uid)
-    );
-    const unchecked = displayItems.filter((i) => !i.checked).length;
-    // Empty categories (zero unchecked items) are not displayed at all — no header,
-    // no placeholder. This matches the header count shown to the user.
-    if (unchecked === 0) return null;
+    const items = this._visibleItems(cat);
+    const unchecked = items.filter((i) => !this._isChecked(i)).length;
 
     const wrap = document.createElement("div");
     wrap.className = "asc-cat";
-    const collapsed = this._collapse.isCategoryCollapsed(shop.name, cat.name, !!cat.collapsed);
+    const autoHint = this._categoryAutoHint(cat);
+    const collapsed = this._collapse.isCategoryCollapsed(shop.name, cat.name, autoHint);
 
     const header = document.createElement("button");
     header.className = "asc-cat-header";
     header.setAttribute("aria-expanded", String(!collapsed));
     setText(header, `${cat.name} (${unchecked})`);
     header.addEventListener("click", () => {
-      this._collapse.toggleCategory(shop.name, cat.name, !!cat.collapsed);
+      this._collapse.toggleCategory(shop.name, cat.name, autoHint);
       this._render();
     });
     wrap.appendChild(header);
@@ -716,7 +927,7 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
 
     const list = document.createElement("ul");
     list.className = "asc-items";
-    for (const item of displayItems) {
+    for (const item of items) {
       list.appendChild(this._renderItem(item, grace));
     }
     wrap.appendChild(list);
@@ -727,13 +938,13 @@ class AlexaShoppingCategoriserCard extends HTMLElement {
     const li = document.createElement("li");
     li.className = "asc-item";
 
-    const checked = item.checked || this._tick.isUndoable(item.uid);
+    const checked = this._isChecked(item);
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = checked;
     box.setAttribute("aria-label", item.name);
     box.addEventListener("change", () => {
-      if (this._tick.isUndoable(item.uid) || item.checked) {
+      if (this._isChecked(item)) {
         this._tick.undo(item.uid, item.name);
       } else {
         this._tick.tap(item.uid, item.name, grace);

@@ -268,3 +268,50 @@ test("card shows a version footer when served with a version, omits it otherwise
     assert.equal(footer, undefined, "footer omitted when version is unknown");
   }
 });
+
+// --- instant feedback ----------------------------------------------------
+
+const checkbox = (card) =>
+  card.shadowRoot.query((e) => e.tagName === "input" && e.type === "checkbox")[0];
+
+test("ticking the last item in a group shows it ticked with Undo before the call returns", () => {
+  const hass = makeHassWithItem([]);
+  hass.callService = () => new Promise(() => {}); // never replies
+  const card = mountCard(hass);
+  checkbox(card).dispatch("change");
+  assert.equal(checkbox(card).checked, true);
+  assert.equal(card.shadowRoot.byClass("asc-undo").length, 1);
+
+  // Sensor catches up: the server marks the now-empty groups collapsed; Undo must stay.
+  const next = makeHassWithItem([]);
+  const shop = next.states["sensor.test"].attributes.shop_groups[0];
+  shop.collapsed = true;
+  shop.categories[0].collapsed = true;
+  shop.categories[0].items[0].checked = true;
+  card.hass = next;
+  assert.equal(card.shadowRoot.byClass("asc-undo").length, 1);
+});
+
+test("a shop holding only completed items is not rendered, even when auto-collapsed", () => {
+  const hass = makeHassWithItem([]);
+  const shop = hass.states["sensor.test"].attributes.shop_groups[0];
+  shop.collapsed = true;
+  shop.categories[0].items[0].checked = true;
+  assert.equal(mountCard(hass).shadowRoot.byClass("asc-shop").length, 0);
+});
+
+test("updates to other entities do not rebuild the card", () => {
+  const hass = makeHassWithItem([]);
+  const card = mountCard(hass);
+  const before = checkbox(card);
+  card.hass = { ...hass, states: { ...hass.states, "light.kitchen": { state: "on" } } };
+  assert.equal(checkbox(card), before);
+});
+
+test("typed add-item text survives a sensor update", () => {
+  const card = mountCard(makeHassWithItem([]));
+  const input = () => card.shadowRoot.byClass("asc-add")[0].children[0];
+  input().value = "oat mi";
+  card.hass = makeHassWithItem([]);
+  assert.equal(input().value, "oat mi");
+});
